@@ -121,6 +121,7 @@ _CHART_ENTRY_KEYS = {
     "operatorPolicySubscriptionFields",
     "security-context-constraints",
     "auto-install-for-all-clusters",
+    "useGlobalSetPlacement",
     "crd-path",
 }
 
@@ -148,6 +149,7 @@ _BOOL_FIELDS = {
     "skipRBACOverrides",
     "updateChartVersion",
     "auto-install-for-all-clusters",
+    "useGlobalSetPlacement",
     "ignore-webhook-definitions",
 }
 
