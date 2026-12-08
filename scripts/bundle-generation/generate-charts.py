@@ -14,6 +14,7 @@ import sys
 
 import yaml
 from chart_utils import (
+    FIXED_NAMESPACE_EXTRA_KINDS,
     NAMESPACE_SCOPED_KINDS,
     RESOURCE_KINDS,
     find_templates_of_type,
@@ -1131,12 +1132,15 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                     if kind == 'Deployment':
                         resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
 
-                # fixed_namespace overrides the usual `default(...)` templating entirely: every
-                # resource this chart ships (including kinds outside namespace_scoped_kinds, such
-                # as CRD-defined custom kinds) gets a plain hardcoded literal namespace, since the
-                # consuming operator will never leave .Values.global.namespace unset for this
-                # chart to fall back from.
-                if fixed_namespace:
+                # fixed_namespace overrides the usual `default(...)` templating entirely for
+                # namespace-scoped kinds (including the CRD-defined/policy kinds in
+                # FIXED_NAMESPACE_EXTRA_KINDS that are deliberately excluded from
+                # namespace_scoped_kinds): every one gets a plain hardcoded literal namespace,
+                # since the consuming operator will never leave .Values.global.namespace unset
+                # for this chart to fall back from. Cluster-scoped kinds (ClusterRole,
+                # ClusterRoleBinding, ClusterManagementAddOn, AddOnTemplate, etc.) are excluded
+                # here -- they have no metadata.namespace field to set.
+                if fixed_namespace and (kind in namespace_scoped_kinds or kind in FIXED_NAMESPACE_EXTRA_KINDS):
                     resource_data['metadata']['namespace'] = fixed_namespace
                     logging.info(f"Namespace for '{resource_name}' fixed to: {fixed_namespace}")
                 # Ensure namespace is set for namespace-scoped resources

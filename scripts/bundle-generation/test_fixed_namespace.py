@@ -126,6 +126,29 @@ class TestFixedNamespace(unittest.TestCase):
             self.assertEqual(updated['metadata']['namespace'], 'dynamic-scoring')
             self.assertEqual(updated['subjects'][0]['namespace'], 'dynamic-scoring')
 
+    def test_cluster_scoped_kinds_are_not_given_a_namespace(self):
+        """fixed_namespace must never add metadata.namespace to cluster-scoped
+        kinds like ClusterRole -- that field doesn't exist on those kinds."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chart = _build_chart(tmpdir, {
+                'clusterrole.yaml': {
+                    'apiVersion': 'rbac.authorization.k8s.io/v1',
+                    'kind': 'ClusterRole',
+                    'metadata': {'name': 'dynamic-scoring-addon'},
+                    'rules': [],
+                },
+            })
+
+            generate_charts.update_helm_resources(
+                'test-chart', chart, False, [], [], 'release-5.1',
+                fixed_namespace='dynamic-scoring',
+            )
+
+            with open(os.path.join(chart, 'templates', 'clusterrole.yaml')) as f:
+                updated = yaml.safe_load(f)
+
+            self.assertNotIn('namespace', updated['metadata'])
+
     def test_without_fixed_namespace_behavior_is_unchanged(self):
         """Charts that don't opt in keep the existing default(...) templating."""
         with tempfile.TemporaryDirectory() as tmpdir:

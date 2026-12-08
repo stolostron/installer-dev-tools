@@ -57,6 +57,17 @@ NAMESPACE_SCOPED_KINDS = [
     "Service", "StatefulSet", "VerticalPodAutoscaler",
 ]
 
+# Namespace-scoped kinds that are deliberately excluded from
+# NAMESPACE_SCOPED_KINDS (see the note above) because they rely on
+# fixed-namespace instead of the generic default(...) namespace templating.
+# Used only to gate fixed-namespace's metadata.namespace override -- kept
+# separate from NAMESPACE_SCOPED_KINDS so cluster-scoped kinds in
+# RESOURCE_KINDS (ClusterRole, ClusterRoleBinding, ClusterManagementAddOn,
+# AddOnTemplate, etc.) never get an erroneous namespace field.
+FIXED_NAMESPACE_EXTRA_KINDS = [
+    "DynamicScorer", "DynamicScoringConfig", "Policy", "PlacementBinding",
+]
+
 
 # ---------------------------------------------------------------------------
 # Unified version compatibility check
