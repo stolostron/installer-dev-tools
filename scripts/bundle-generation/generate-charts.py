@@ -108,8 +108,15 @@ def installAddonForAllClusters(yamlContent):
     yamlContent['spec']['installStrategy'] = install_strategy
 
 
-def updateServiceAccount(yamlContent):
-    yamlContent['metadata'].pop('namespace', None)
+def updateServiceAccount(yamlContent, fixed_namespace=None):
+    if fixed_namespace:
+        # ServiceAccounts normally carry no namespace at all, relying on the consuming
+        # operator stamping its own install namespace at apply time (same fallback
+        # Deployments use, see updateDeployments). fixed_namespace charts must not be
+        # subject to that fallback, so keep an explicit, hardcoded namespace here instead.
+        yamlContent['metadata']['namespace'] = fixed_namespace
+    else:
+        yamlContent['metadata'].pop('namespace', None)
 
 def updateClusterRoleBinding(yamlContent):
     subjectsList = yamlContent['subjects']
@@ -373,6 +380,7 @@ def escapeTemplateVariables(helmChart, variables, branch=None):
 def updateResources(outputDir, repo, chart, branch):
     logging.info("Starting resource update process ...")
     errors = []
+    fixed_namespace = chart.get('fixed-namespace')
 
     # Create main folder
     always_or_toggle = chart['always-or-toggle']
@@ -419,7 +427,7 @@ def updateResources(outputDir, repo, chart, branch):
 
             elif kind == "ServiceAccount":
                 logging.info(f"Updating ServiceAccount in {filePath}")
-                updateServiceAccount(yamlContent)
+                updateServiceAccount(yamlContent, fixed_namespace=fixed_namespace)
                 changed = True
 
             elif kind == "ClusterRoleBinding":

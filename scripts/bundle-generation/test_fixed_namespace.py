@@ -174,6 +174,55 @@ class TestFixedNamespace(unittest.TestCase):
             )
 
 
+class TestUpdateResourcesServiceAccount(unittest.TestCase):
+    """updateResources' ServiceAccount handling must keep the fixed namespace
+    instead of popping it -- ServiceAccounts normally carry no namespace at
+    all, relying on the consuming operator's implicit stamping fallback,
+    which is exactly what fixed-namespace charts must not depend on."""
+
+    def _build_chart(self, tmpdir, chart_name, content):
+        chart_dir = os.path.join(tmpdir, 'charts', 'toggle', chart_name)
+        tpl_dir = os.path.join(chart_dir, 'templates')
+        os.makedirs(tpl_dir)
+        with open(os.path.join(tpl_dir, 'sa.yaml'), 'w') as f:
+            yaml.dump(content, f, sort_keys=False)
+        return tmpdir
+
+    def test_namespace_is_kept_when_fixed_namespace_set(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outputDir = self._build_chart(tmpdir, 'test-chart', {
+                'apiVersion': 'v1',
+                'kind': 'ServiceAccount',
+                'metadata': {'name': 'controller-sa'},
+            })
+            chart = {
+                'name': 'test-chart',
+                'always-or-toggle': 'toggle',
+                'fixed-namespace': 'dynamic-scoring',
+            }
+
+            generate_charts.updateResources(outputDir, 'test-repo', chart, 'release-5.1')
+
+            with open(os.path.join(outputDir, 'charts', 'toggle', 'test-chart', 'templates', 'sa.yaml')) as f:
+                updated = yaml.safe_load(f)
+            self.assertEqual(updated['metadata']['namespace'], 'dynamic-scoring')
+
+    def test_namespace_is_stripped_without_fixed_namespace(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outputDir = self._build_chart(tmpdir, 'test-chart', {
+                'apiVersion': 'v1',
+                'kind': 'ServiceAccount',
+                'metadata': {'name': 'controller-sa', 'namespace': 'whatever'},
+            })
+            chart = {'name': 'test-chart', 'always-or-toggle': 'toggle'}
+
+            generate_charts.updateResources(outputDir, 'test-repo', chart, 'release-5.1')
+
+            with open(os.path.join(outputDir, 'charts', 'toggle', 'test-chart', 'templates', 'sa.yaml')) as f:
+                updated = yaml.safe_load(f)
+            self.assertNotIn('namespace', updated['metadata'])
+
+
 class TestEnsureFixedNamespaceResource(unittest.TestCase):
     """ensure_fixed_namespace_resource must synthesize a Namespace manifest
     only when one doesn't already exist for the fixed namespace."""
