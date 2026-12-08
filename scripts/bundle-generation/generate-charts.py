@@ -664,7 +664,7 @@ def inject_probe_config_helm_templates(deployment_file):
         f.writelines(lines)
 
 # updateDeployments adds standard configuration to the deployments (antiaffinity, security policies, and tolerations)
-def updateDeployments(chartName, helmChart, exclusions, inclusions, branch):
+def updateDeployments(chartName, helmChart, exclusions, inclusions, branch, fixed_namespace=None):
     logging.info("Updating deployments with antiaffinity, security policies, and tolerations ...")
     deploySpecYaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), "chart-templates/templates/deploymentspec.yaml")
     with open(deploySpecYaml, 'r') as f:
@@ -678,7 +678,14 @@ def updateDeployments(chartName, helmChart, exclusions, inclusions, branch):
             if not isinstance(deploy, dict) or deploy.get('kind') != 'Deployment':
                 continue
 
-            deploy['metadata'].pop('namespace', None)
+            if fixed_namespace:
+                # Deployments normally carry no namespace at all, relying on the consuming
+                # operator stamping its own install namespace at apply time. fixed_namespace
+                # charts must not be subject to that fallback, so keep an explicit, hardcoded
+                # namespace here instead of popping it.
+                deploy['metadata']['namespace'] = fixed_namespace
+            else:
+                deploy['metadata'].pop('namespace', None)
             affinity = copy.deepcopy(deploySpec['affinity'])
             affinityList = affinity['podAntiAffinity']['preferredDuringSchedulingIgnoredDuringExecution']
             for antiaffinity in affinityList:
@@ -1576,7 +1583,7 @@ def injectRequirements(helm_chart_path, chart, branch):
                               chart.get('operatorPolicySubscriptionFields'), preserved_files,
                               fixed_namespace=fixed_namespace)
 
-    updateDeployments(chart_name, helm_chart_path, exclusions, inclusions, branch)
+    updateDeployments(chart_name, helm_chart_path, exclusions, inclusions, branch, fixed_namespace=fixed_namespace)
 
     if fixed_namespace:
         ensure_fixed_namespace_resource(helm_chart_path, fixed_namespace)
