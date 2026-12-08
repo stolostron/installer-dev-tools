@@ -27,7 +27,8 @@ from packaging import version
 RESOURCE_KINDS = [
     "AddOnTemplate", "Certificate", "ClusterManagementAddOn",
     "ClusterRole", "ClusterRoleBinding", "ConfigMap", "ConsolePlugin",
-    "Deployment", "Issuer", "Job", "ManagedClusterSetBinding",
+    "Deployment", "DynamicScorer", "DynamicScoringConfig", "Issuer", "Job",
+    "ManagedClusterSetBinding",
     "MulticlusterRoleAssignment", "MutatingWebhookConfiguration",
     "NetworkPolicy", "PersistentVolumeClaim", "Placement",
     "PodDisruptionBudget", "Role", "RoleBinding", "Route", "Secret",
@@ -35,6 +36,14 @@ RESOURCE_KINDS = [
     "VerticalPodAutoscaler",
 ]
 
+# NOTE: DynamicScorer and DynamicScoringConfig (dynamic-scoring.open-cluster-management.io)
+# are intentionally NOT included here. They are namespace-scoped, but this list controls
+# which kinds get the generic `{{ default "<literal>" .Values.global.namespace }}`
+# namespace-templating treatment in update_helm_resources, and the dynamic-scoring-framework
+# and dynamic-scoring-sample-scorer charts that ship them use the `fixed-namespace`
+# chart-config option instead (see update_helm_resources), which bypasses that treatment
+# entirely in favor of a hardcoded literal. They are still listed in RESOURCE_KINDS so
+# `fixed-namespace` processing (and any other kind-generic handling) reaches them.
 NAMESPACE_SCOPED_KINDS = [
     "Certificate", "ConfigMap", "Deployment", "Issuer", "Job",
     "ManagedClusterSetBinding", "MulticlusterRoleAssignment",

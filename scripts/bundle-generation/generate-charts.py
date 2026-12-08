@@ -994,9 +994,72 @@ def _represent_multiline_string(dumper, data):
 
 LiteralBlockDumper.add_representer(str, _represent_multiline_string)
 
+def ensure_fixed_namespace_resource(helmChart, fixed_namespace):
+    """Ensure a chart using fixed_namespace ships exactly one Namespace
+    manifest for it, named for the fixed namespace.
+
+    Charts whose upstream source already renders its own Namespace resource
+    (e.g. it ships a namespace.yaml template) have that resource renamed in
+    place to match fixed_namespace, rather than left stale alongside a newly
+    synthesized one. Otherwise, a minimal Namespace manifest is written so
+    the fixed namespace actually gets created on cluster rather than assumed
+    to pre-exist.
+    """
+    templates_dir = os.path.join(helmChart, "templates")
+    if not os.path.isdir(templates_dir):
+        return
+
+    for filename in os.listdir(templates_dir):
+        if not filename.endswith((".yaml", ".yml")):
+            continue
+        filePath = os.path.join(templates_dir, filename)
+        try:
+            with open(filePath, 'r', encoding='utf-8') as f:
+                doc = yaml.safe_load(f)
+        except (yaml.YAMLError, OSError):
+            continue
+        if isinstance(doc, dict) and doc.get('kind') == 'Namespace':
+            existing_name = (doc.get('metadata') or {}).get('name')
+            if existing_name == fixed_namespace:
+                logging.info(
+                    f"Chart already ships a Namespace manifest for '{fixed_namespace}' "
+                    f"({filename}), skipping synthesis."
+                )
+                return
+            logging.warning(
+                f"Chart ships a Namespace manifest for '{existing_name}' in {filename}, "
+                f"which does not match fixed-namespace '{fixed_namespace}'. Renaming it "
+                "in place instead of leaving a stale namespace alongside a new one."
+            )
+            doc.setdefault('metadata', {})['name'] = fixed_namespace
+            with open(filePath, 'w', encoding='utf-8') as f:
+                yaml.dump(doc, f, default_flow_style=False, sort_keys=True)
+            return
+
+    namespace_manifest = {
+        'apiVersion': 'v1',
+        'kind': 'Namespace',
+        'metadata': {
+            'name': fixed_namespace,
+        },
+    }
+    destination = os.path.join(templates_dir, f"00-{fixed_namespace}-namespace.yaml")
+    with open(destination, 'w', encoding='utf-8') as f:
+        yaml.dump(namespace_manifest, f, default_flow_style=False, sort_keys=True)
+    logging.info(f"Synthesized Namespace manifest for '{fixed_namespace}' at {destination}")
+
 # updateHelmResources adds standard configuration to the generic kubernetes resources
-def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions, inclusions, branch, subscription_extra_fields=None, preserved_files=None):
+def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions, inclusions, branch, subscription_extra_fields=None, preserved_files=None, fixed_namespace=None):
     """Apply Helm templating and standard configuration to rendered chart resources.
+
+    fixed_namespace, when set, hardcodes every namespace-scoped resource's
+    metadata.namespace (and any corresponding subject/placement namespace
+    fields) to that literal string instead of the usual
+    `{{ default "<chart literal>" .Values.global.namespace }}` templating.
+    Use this for charts that must install into a namespace the consuming
+    operator does not expose through its standard `global.namespace` value
+    (e.g. a dedicated namespace fixed by convention rather than tracking the
+    operator's own install namespace).
 
     Rewrites namespaces, image references, RBAC subjects, and other
     chart-specific fields in place so the copied chart can be re-rendered
@@ -1052,7 +1115,13 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                     continue
                 resource_name = resource_data.get('metadata', {}).get('name')
                 logging.info(f"Processing resource: {resource_name} from template: {template_path}")
-                resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
+                # When fixed_namespace is set, resolve any lingering PLACEHOLDER_NAMESPACE
+                # (from fields that reference .Values.global.namespace directly, including
+                # kinds like DynamicScorer that the metadata.namespace block below does not
+                # cover) straight to the literal, instead of the live Helm template.
+                resource_data = replace_default(
+                    resource_data, 'PLACEHOLDER_NAMESPACE',
+                    fixed_namespace if fixed_namespace else '{{ .Values.global.namespace }}')
 
                 if chartName == 'flight-control':
                     if kind == 'ConsolePlugin':
@@ -1062,8 +1131,16 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                     if kind == 'Deployment':
                         resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
 
+                # fixed_namespace overrides the usual `default(...)` templating entirely: every
+                # resource this chart ships (including kinds outside namespace_scoped_kinds, such
+                # as CRD-defined custom kinds) gets a plain hardcoded literal namespace, since the
+                # consuming operator will never leave .Values.global.namespace unset for this
+                # chart to fall back from.
+                if fixed_namespace:
+                    resource_data['metadata']['namespace'] = fixed_namespace
+                    logging.info(f"Namespace for '{resource_name}' fixed to: {fixed_namespace}")
                 # Ensure namespace is set for namespace-scoped resources
-                if kind in namespace_scoped_kinds:
+                elif kind in namespace_scoped_kinds:
                     resource_namespace = resource_data['metadata'].get('namespace')
 
                     # Note: PLACEHOLDER_NAMESPACE has already been replaced with {{ .Values.global.namespace }} at line 960
@@ -1174,27 +1251,35 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
 
                 if chartName != "managed-serviceaccount":
                     if kind == "ClusterRoleBinding" or kind == "RoleBinding":
-                        # Fallback for subjects that do not carry a namespace. Reset per
-                        # resource so one binding cannot leak its namespace into another.
-                        target_namespace = default_namespace
-                        if 'subjects' in resource_data:
+                        if fixed_namespace and 'subjects' in resource_data:
                             for subject in resource_data['subjects']:
-                                subject_namespace = subject.get('namespace', None)
-                                if subject_namespace is None:
-                                    # If no namespace is found, use the default Helm namespace
-                                    subject['namespace'] = target_namespace
-                                elif subject_namespace == default_namespace:
-                                    # Already set to the plain template variable, leave as is
-                                    target_namespace = subject_namespace
-                                elif '{{' in str(subject_namespace) and 'default' in str(subject_namespace):
-                                    # Already has the default template pattern, leave as is
-                                    target_namespace = subject_namespace
-                                else:
-                                    # Update target_namespace to reflect the subject_namespace
-                                    target_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
-                                    subject['namespace'] = target_namespace
-                            logging.info(f"Subject namespace for {resource_name} set to: {target_namespace} (Helm default used).\n")
-                resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
+                                if 'namespace' in subject:
+                                    subject['namespace'] = fixed_namespace
+                            logging.info(f"Subject namespace for {resource_name} fixed to: {fixed_namespace}\n")
+                        elif not fixed_namespace:
+                            # Fallback for subjects that do not carry a namespace. Reset per
+                            # resource so one binding cannot leak its namespace into another.
+                            target_namespace = default_namespace
+                            if 'subjects' in resource_data:
+                                for subject in resource_data['subjects']:
+                                    subject_namespace = subject.get('namespace', None)
+                                    if subject_namespace is None:
+                                        # If no namespace is found, use the default Helm namespace
+                                        subject['namespace'] = target_namespace
+                                    elif subject_namespace == default_namespace:
+                                        # Already set to the plain template variable, leave as is
+                                        target_namespace = subject_namespace
+                                    elif '{{' in str(subject_namespace) and 'default' in str(subject_namespace):
+                                        # Already has the default template pattern, leave as is
+                                        target_namespace = subject_namespace
+                                    else:
+                                        # Update target_namespace to reflect the subject_namespace
+                                        target_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
+                                        subject['namespace'] = target_namespace
+                                logging.info(f"Subject namespace for {resource_name} set to: {target_namespace} (Helm default used).\n")
+                resource_data = replace_default(
+                    resource_data, 'PLACEHOLDER_NAMESPACE',
+                    fixed_namespace if fixed_namespace else '{{ .Values.global.namespace }}')
 
                 changed = True
 
@@ -1460,6 +1545,7 @@ def injectRequirements(helm_chart_path, chart, branch):
     security_context_constraints = chart.get("security-context-constraints", [])
     skip_rbac_overrides = chart.get("skipRBACOverrides", False)
     preserved_files = chart.get("preserve_files", [])
+    fixed_namespace = chart.get("fixed-namespace")
 
     errors = []
     errors.extend(fixImageReferences(helm_chart_path, image_mappings, branch=branch) or [])
@@ -1483,9 +1569,13 @@ def injectRequirements(helm_chart_path, chart, branch):
 
     if is_version_compatible(branch, '2.13', '2.8', '2.13'):
         update_helm_resources(chart_name, helm_chart_path, skip_rbac_overrides, exclusions, inclusions, branch,
-                              chart.get('operatorPolicySubscriptionFields'), preserved_files)
+                              chart.get('operatorPolicySubscriptionFields'), preserved_files,
+                              fixed_namespace=fixed_namespace)
 
     updateDeployments(chart_name, helm_chart_path, exclusions, inclusions, branch)
+
+    if fixed_namespace:
+        ensure_fixed_namespace_resource(helm_chart_path, fixed_namespace)
 
     logging.info("Updated Chart '%s' successfully", helm_chart_path)
     return errors
