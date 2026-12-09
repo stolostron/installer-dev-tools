@@ -121,6 +121,7 @@ _CHART_ENTRY_KEYS = {
     "operatorPolicySubscriptionFields",
     "security-context-constraints",
     "auto-install-for-all-clusters",
+    "fixed-namespace",
     "crd-path",
 }
 

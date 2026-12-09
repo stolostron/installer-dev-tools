@@ -14,6 +14,7 @@ import sys
 
 import yaml
 from chart_utils import (
+    FIXED_NAMESPACE_EXTRA_KINDS,
     NAMESPACE_SCOPED_KINDS,
     RESOURCE_KINDS,
     find_templates_of_type,
@@ -107,8 +108,15 @@ def installAddonForAllClusters(yamlContent):
     yamlContent['spec']['installStrategy'] = install_strategy
 
 
-def updateServiceAccount(yamlContent):
-    yamlContent['metadata'].pop('namespace', None)
+def updateServiceAccount(yamlContent, fixed_namespace=None):
+    if fixed_namespace:
+        # ServiceAccounts normally carry no namespace at all, relying on the consuming
+        # operator stamping its own install namespace at apply time (same fallback
+        # Deployments use, see updateDeployments). fixed_namespace charts must not be
+        # subject to that fallback, so keep an explicit, hardcoded namespace here instead.
+        yamlContent['metadata']['namespace'] = fixed_namespace
+    else:
+        yamlContent['metadata'].pop('namespace', None)
 
 def updateClusterRoleBinding(yamlContent):
     subjectsList = yamlContent['subjects']
@@ -328,7 +336,7 @@ def merge_operatorpolicy_values(values_path, defaults):
     logging.info("Seeded OperatorPolicy defaults for %s in %s", ', '.join(sorted(defaults)), values_path)
 
 
-def ensure_addontemplate_namespace(resource_data, resource_name, default_namespace):
+def ensure_addontemplate_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     if 'spec' not in resource_data:
         return
     
@@ -345,7 +353,10 @@ def ensure_addontemplate_namespace(resource_data, resource_name, default_namespa
     for manifest in manifests:
         if 'metadata' in manifest and 'namespace' in manifest['metadata']:
             manifest_namespace = manifest['metadata']['namespace']
-            if manifest_namespace == 'open-cluster-management':
+            if fixed_namespace:
+                manifest['metadata']['namespace'] = fixed_namespace
+                logging.info(f"AddOnTemplate manifest {manifest.get('kind', 'Unknown')} namespace for '{resource_name}' fixed to: '{fixed_namespace}'")
+            elif manifest_namespace == 'open-cluster-management':
                 manifest_namespace = f"{{{{ default \"{manifest_namespace}\" .Values.global.namespace }}}}"
                 manifest['metadata']['namespace'] = manifest_namespace
                 logging.info(f"AddOnTemplate manifest {manifest.get('kind', 'Unknown')} namespace for '{resource_name}' set to: '{manifest_namespace}'")
@@ -372,6 +383,7 @@ def escapeTemplateVariables(helmChart, variables, branch=None):
 def updateResources(outputDir, repo, chart, branch):
     logging.info("Starting resource update process ...")
     errors = []
+    fixed_namespace = chart.get('fixed-namespace')
 
     # Create main folder
     always_or_toggle = chart['always-or-toggle']
@@ -418,7 +430,7 @@ def updateResources(outputDir, repo, chart, branch):
 
             elif kind == "ServiceAccount":
                 logging.info(f"Updating ServiceAccount in {filePath}")
-                updateServiceAccount(yamlContent)
+                updateServiceAccount(yamlContent, fixed_namespace=fixed_namespace)
                 changed = True
 
             elif kind == "ClusterRoleBinding":
@@ -663,7 +675,7 @@ def inject_probe_config_helm_templates(deployment_file):
         f.writelines(lines)
 
 # updateDeployments adds standard configuration to the deployments (antiaffinity, security policies, and tolerations)
-def updateDeployments(chartName, helmChart, exclusions, inclusions, branch):
+def updateDeployments(chartName, helmChart, exclusions, inclusions, branch, fixed_namespace=None):
     logging.info("Updating deployments with antiaffinity, security policies, and tolerations ...")
     deploySpecYaml = os.path.join(os.path.dirname(os.path.realpath(__file__)), "chart-templates/templates/deploymentspec.yaml")
     with open(deploySpecYaml, 'r') as f:
@@ -677,7 +689,14 @@ def updateDeployments(chartName, helmChart, exclusions, inclusions, branch):
             if not isinstance(deploy, dict) or deploy.get('kind') != 'Deployment':
                 continue
 
-            deploy['metadata'].pop('namespace', None)
+            if fixed_namespace:
+                # Deployments normally carry no namespace at all, relying on the consuming
+                # operator stamping its own install namespace at apply time. fixed_namespace
+                # charts must not be subject to that fallback, so keep an explicit, hardcoded
+                # namespace here instead of popping it.
+                deploy['metadata']['namespace'] = fixed_namespace
+            else:
+                deploy['metadata'].pop('namespace', None)
             affinity = copy.deepcopy(deploySpec['affinity'])
             affinityList = affinity['podAntiAffinity']['preferredDuringSchedulingIgnoredDuringExecution']
             for antiaffinity in affinityList:
@@ -783,7 +802,7 @@ def ensure_managedclustersetbinding_namespace(resource_data, resource_name, defa
         mcsb_metadata['namespace'] = mcsb_namespace
         logging.info(f"Namespace for ManagedClusterSetBinding {resource_name} set to {mcsb_namespace}")
 
-def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace):
+def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures that namespace references in MulticlusterRoleAssignment subject and placements are templated.
 
@@ -792,12 +811,15 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
     spec.roleAssignments[].clusterSelection.placements[].namespace.
 
     If namespace fields are set to 'open-cluster-management', they are wrapped in a Helm
-    `default` function to allow overriding via `.Values.global.namespace`.
+    `default` function to allow overriding via `.Values.global.namespace`. When fixed_namespace
+    is set, both are hardcoded to that literal instead (see ensure_clustermanagementaddon_namespace
+    for why default(...) cannot work for a consumer that always sets global.namespace).
 
     Args:
         resource_data (dict): The MulticlusterRoleAssignment resource data dictionary.
         resource_name (str): The name of the MulticlusterRoleAssignment resource.
         default_namespace (str): The default namespace template to use.
+        fixed_namespace (str): If set, hardcode namespaces to this literal instead of templating.
 
     Returns:
         None: Modifies resource_data in place.
@@ -811,7 +833,10 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
     if 'subject' in spec:
         subject = spec['subject']
         subject_namespace = subject.get('namespace', default_namespace)
-        if subject_namespace == 'open-cluster-management':
+        if fixed_namespace:
+            subject['namespace'] = fixed_namespace
+            logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} subject fixed to {fixed_namespace}")
+        elif subject_namespace == 'open-cluster-management':
             subject_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
             subject['namespace'] = subject_namespace
             logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} subject set to {subject_namespace}")
@@ -826,12 +851,15 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
                 continue
             for placement in cluster_selection['placements']:
                 placement_namespace = placement.get('namespace', default_namespace)
-                if placement_namespace == 'open-cluster-management':
+                if fixed_namespace:
+                    placement['namespace'] = fixed_namespace
+                    logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} placement '{placement.get('name')}' fixed to {fixed_namespace}")
+                elif placement_namespace == 'open-cluster-management':
                     placement_namespace = f"{{{{ default \"{placement_namespace}\" .Values.global.namespace }}}}"
                     placement['namespace'] = placement_namespace
                     logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} placement '{placement.get('name')}' set to {placement_namespace}")
 
-def ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace):
+def ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures namespace references in a ClusterManagementAddOn are templated.
 
@@ -842,6 +870,14 @@ def ensure_clustermanagementaddon_namespace(resource_data, resource_name, defaul
     ``{{ default "<chart value>" .Values.global.namespace }}`` so a consumer can
     override it through ``global.namespace`` while releases that do not supply
     that value keep rendering the namespace the chart shipped with.
+
+    When fixed_namespace is set, both defaultConfigs and installStrategy
+    placement namespaces are hardcoded to that literal instead -- same
+    reasoning as the fixed_namespace branch in update_helm_resources: a
+    consumer that always sets global.namespace makes the default(...)
+    fallback unreachable, which would otherwise leave a placement (or
+    defaultConfig) reference pointing at a namespace where nothing the chart
+    ships actually exists.
     """
     if 'spec' not in resource_data:
         return
@@ -854,19 +890,25 @@ def ensure_clustermanagementaddon_namespace(resource_data, resource_name, defaul
         default_config_namespace = default_config.get('namespace')
         if not default_config_namespace or is_helm_template(default_config_namespace):
             continue
-        default_config['namespace'] = f"{{{{ default \"{default_config_namespace}\" .Values.global.namespace }}}}"
+        if fixed_namespace:
+            default_config['namespace'] = fixed_namespace
+        else:
+            default_config['namespace'] = f"{{{{ default \"{default_config_namespace}\" .Values.global.namespace }}}}"
         logging.info(f"Namespace for defaultConfig '{default_config.get('name')}' for {resource_name} set to {default_config['namespace']}")
 
     cma_install_strategy = cma_spec.get('installStrategy') or {}
     for placement in cma_install_strategy.get('placements') or []:
         placement_namespace = placement.get('namespace', default_namespace)
-        if placement_namespace == 'open-cluster-management':
+        if fixed_namespace:
+            placement['namespace'] = fixed_namespace
+            logging.info(f"Namespace for Placement {placement['name']} for {resource_name} fixed to {fixed_namespace}")
+        elif placement_namespace == 'open-cluster-management':
             placement_namespace = f"{{{{ default \"{placement_namespace}\" .Values.global.namespace }}}}"
             placement['namespace'] = placement_namespace
             logging.info(f"Namespace for Placement {placement['name']} for {resource_name} set to {placement_namespace}")
     
 
-def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
+def ensure_webhook_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures that the namespace for webhooks in a MutatingWebhookConfiguration or 
     ValidatingWebhookConfiguration is set correctly. Uses Helm templating to 
@@ -876,6 +918,10 @@ def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
         resource_data (dict): The webhook configuration resource data.
         resource_name (str): The name of the webhook resource.
         default_namespace (str): The default namespace to use if not set.
+        fixed_namespace (str): If set, hardcode the namespace to this literal
+            instead of templating it (see ensure_clustermanagementaddon_namespace
+            for why default(...) cannot work for a consumer that always sets
+            global.namespace).
 
     Returns:
         None: Modifies resource_data in place.
@@ -894,7 +940,9 @@ def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
         service_namespace = service.get('namespace')
         service_path = service.get('path')
 
-        if service_namespace is None:
+        if fixed_namespace:
+            service_namespace = fixed_namespace
+        elif service_namespace is None:
             # Use the default Helm namespace if not specified
             service_namespace = default_namespace
         elif service_namespace == default_namespace:
@@ -994,9 +1042,72 @@ def _represent_multiline_string(dumper, data):
 
 LiteralBlockDumper.add_representer(str, _represent_multiline_string)
 
+def ensure_fixed_namespace_resource(helmChart, fixed_namespace):
+    """Ensure a chart using fixed_namespace ships exactly one Namespace
+    manifest for it, named for the fixed namespace.
+
+    Charts whose upstream source already renders its own Namespace resource
+    (e.g. it ships a namespace.yaml template) have that resource renamed in
+    place to match fixed_namespace, rather than left stale alongside a newly
+    synthesized one. Otherwise, a minimal Namespace manifest is written so
+    the fixed namespace actually gets created on cluster rather than assumed
+    to pre-exist.
+    """
+    templates_dir = os.path.join(helmChart, "templates")
+    if not os.path.isdir(templates_dir):
+        return
+
+    for filename in os.listdir(templates_dir):
+        if not filename.endswith((".yaml", ".yml")):
+            continue
+        filePath = os.path.join(templates_dir, filename)
+        try:
+            with open(filePath, 'r', encoding='utf-8') as f:
+                doc = yaml.safe_load(f)
+        except (yaml.YAMLError, OSError):
+            continue
+        if isinstance(doc, dict) and doc.get('kind') == 'Namespace':
+            existing_name = (doc.get('metadata') or {}).get('name')
+            if existing_name == fixed_namespace:
+                logging.info(
+                    f"Chart already ships a Namespace manifest for '{fixed_namespace}' "
+                    f"({filename}), skipping synthesis."
+                )
+                return
+            logging.warning(
+                f"Chart ships a Namespace manifest for '{existing_name}' in {filename}, "
+                f"which does not match fixed-namespace '{fixed_namespace}'. Renaming it "
+                "in place instead of leaving a stale namespace alongside a new one."
+            )
+            doc.setdefault('metadata', {})['name'] = fixed_namespace
+            with open(filePath, 'w', encoding='utf-8') as f:
+                yaml.dump(doc, f, default_flow_style=False, sort_keys=True)
+            return
+
+    namespace_manifest = {
+        'apiVersion': 'v1',
+        'kind': 'Namespace',
+        'metadata': {
+            'name': fixed_namespace,
+        },
+    }
+    destination = os.path.join(templates_dir, f"00-{fixed_namespace}-namespace.yaml")
+    with open(destination, 'w', encoding='utf-8') as f:
+        yaml.dump(namespace_manifest, f, default_flow_style=False, sort_keys=True)
+    logging.info(f"Synthesized Namespace manifest for '{fixed_namespace}' at {destination}")
+
 # updateHelmResources adds standard configuration to the generic kubernetes resources
-def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions, inclusions, branch, subscription_extra_fields=None, preserved_files=None):
+def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions, inclusions, branch, subscription_extra_fields=None, preserved_files=None, fixed_namespace=None):
     """Apply Helm templating and standard configuration to rendered chart resources.
+
+    fixed_namespace, when set, hardcodes every namespace-scoped resource's
+    metadata.namespace (and any corresponding subject/placement namespace
+    fields) to that literal string instead of the usual
+    `{{ default "<chart literal>" .Values.global.namespace }}` templating.
+    Use this for charts that must install into a namespace the consuming
+    operator does not expose through its standard `global.namespace` value
+    (e.g. a dedicated namespace fixed by convention rather than tracking the
+    operator's own install namespace).
 
     Rewrites namespaces, image references, RBAC subjects, and other
     chart-specific fields in place so the copied chart can be re-rendered
@@ -1052,7 +1163,13 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                     continue
                 resource_name = resource_data.get('metadata', {}).get('name')
                 logging.info(f"Processing resource: {resource_name} from template: {template_path}")
-                resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
+                # When fixed_namespace is set, resolve any lingering PLACEHOLDER_NAMESPACE
+                # (from fields that reference .Values.global.namespace directly, including
+                # kinds like DynamicScorer that the metadata.namespace block below does not
+                # cover) straight to the literal, instead of the live Helm template.
+                resource_data = replace_default(
+                    resource_data, 'PLACEHOLDER_NAMESPACE',
+                    fixed_namespace if fixed_namespace else '{{ .Values.global.namespace }}')
 
                 if chartName == 'flight-control':
                     if kind == 'ConsolePlugin':
@@ -1062,8 +1179,19 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                     if kind == 'Deployment':
                         resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
 
+                # fixed_namespace overrides the usual `default(...)` templating entirely for
+                # namespace-scoped kinds (including the CRD-defined/policy kinds in
+                # FIXED_NAMESPACE_EXTRA_KINDS that are deliberately excluded from
+                # namespace_scoped_kinds): every one gets a plain hardcoded literal namespace,
+                # since the consuming operator will never leave .Values.global.namespace unset
+                # for this chart to fall back from. Cluster-scoped kinds (ClusterRole,
+                # ClusterRoleBinding, ClusterManagementAddOn, AddOnTemplate, etc.) are excluded
+                # here -- they have no metadata.namespace field to set.
+                if fixed_namespace and (kind in namespace_scoped_kinds or kind in FIXED_NAMESPACE_EXTRA_KINDS):
+                    resource_data['metadata']['namespace'] = fixed_namespace
+                    logging.info(f"Namespace for '{resource_name}' fixed to: {fixed_namespace}")
                 # Ensure namespace is set for namespace-scoped resources
-                if kind in namespace_scoped_kinds:
+                elif kind in namespace_scoped_kinds:
                     resource_namespace = resource_data['metadata'].get('namespace')
 
                     # Note: PLACEHOLDER_NAMESPACE has already been replaced with {{ .Values.global.namespace }} at line 960
@@ -1090,7 +1218,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure Mutating/Validating WebhookConfigurations has a service namespace set,
                 # defaulting to Helm values if not specified.
                 if kind == "MutatingWebhookConfiguration" or kind == "ValidatingWebhookConfiguration":
-                    ensure_webhook_namespace(resource_data, resource_name, default_namespace)
+                    ensure_webhook_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                 # Ensure ManagedClusterSetBinding has namespace set,
                 # defaulting to Helm values if not specified.
@@ -1100,7 +1228,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure MulticlusterRoleAssignment has namespace set for metadata, subject, and placements,
                 # defaulting to Helm values if not specified.
                 if kind == 'MulticlusterRoleAssignment':
-                    ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace)
+                    ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                 # Ensure Placement has namespace set for open-cluster-management references,
                 # defaulting to Helm values if not specified.
@@ -1110,7 +1238,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure AddOnTemplate has namespace set for nested manifests,
                 # defaulting to Helm values if not specified.
                 if kind == 'AddOnTemplate':
-                    ensure_addontemplate_namespace(resource_data, resource_name, default_namespace)
+                    ensure_addontemplate_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                     # Point any embedded OperatorPolicy subscription at chart
                     # values so the consuming operator can override it per
@@ -1126,7 +1254,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure ClusterManagementAddOn has namespace set,
                 # defaulting to Helm values if not specified.
                 if kind == 'ClusterManagementAddOn':
-                    ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace)
+                    ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
             
                 # Ensure the StatefulSet has a storageClassName set,
                 # defaulting to Helm values if not specified.
@@ -1174,27 +1302,35 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
 
                 if chartName != "managed-serviceaccount":
                     if kind == "ClusterRoleBinding" or kind == "RoleBinding":
-                        # Fallback for subjects that do not carry a namespace. Reset per
-                        # resource so one binding cannot leak its namespace into another.
-                        target_namespace = default_namespace
-                        if 'subjects' in resource_data:
+                        if fixed_namespace and 'subjects' in resource_data:
                             for subject in resource_data['subjects']:
-                                subject_namespace = subject.get('namespace', None)
-                                if subject_namespace is None:
-                                    # If no namespace is found, use the default Helm namespace
-                                    subject['namespace'] = target_namespace
-                                elif subject_namespace == default_namespace:
-                                    # Already set to the plain template variable, leave as is
-                                    target_namespace = subject_namespace
-                                elif '{{' in str(subject_namespace) and 'default' in str(subject_namespace):
-                                    # Already has the default template pattern, leave as is
-                                    target_namespace = subject_namespace
-                                else:
-                                    # Update target_namespace to reflect the subject_namespace
-                                    target_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
-                                    subject['namespace'] = target_namespace
-                            logging.info(f"Subject namespace for {resource_name} set to: {target_namespace} (Helm default used).\n")
-                resource_data = replace_default(resource_data, 'PLACEHOLDER_NAMESPACE', '{{ .Values.global.namespace }}')
+                                if 'namespace' in subject:
+                                    subject['namespace'] = fixed_namespace
+                            logging.info(f"Subject namespace for {resource_name} fixed to: {fixed_namespace}\n")
+                        elif not fixed_namespace:
+                            # Fallback for subjects that do not carry a namespace. Reset per
+                            # resource so one binding cannot leak its namespace into another.
+                            target_namespace = default_namespace
+                            if 'subjects' in resource_data:
+                                for subject in resource_data['subjects']:
+                                    subject_namespace = subject.get('namespace', None)
+                                    if subject_namespace is None:
+                                        # If no namespace is found, use the default Helm namespace
+                                        subject['namespace'] = target_namespace
+                                    elif subject_namespace == default_namespace:
+                                        # Already set to the plain template variable, leave as is
+                                        target_namespace = subject_namespace
+                                    elif '{{' in str(subject_namespace) and 'default' in str(subject_namespace):
+                                        # Already has the default template pattern, leave as is
+                                        target_namespace = subject_namespace
+                                    else:
+                                        # Update target_namespace to reflect the subject_namespace
+                                        target_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
+                                        subject['namespace'] = target_namespace
+                                logging.info(f"Subject namespace for {resource_name} set to: {target_namespace} (Helm default used).\n")
+                resource_data = replace_default(
+                    resource_data, 'PLACEHOLDER_NAMESPACE',
+                    fixed_namespace if fixed_namespace else '{{ .Values.global.namespace }}')
 
                 changed = True
 
@@ -1460,6 +1596,7 @@ def injectRequirements(helm_chart_path, chart, branch):
     security_context_constraints = chart.get("security-context-constraints", [])
     skip_rbac_overrides = chart.get("skipRBACOverrides", False)
     preserved_files = chart.get("preserve_files", [])
+    fixed_namespace = chart.get("fixed-namespace")
 
     errors = []
     errors.extend(fixImageReferences(helm_chart_path, image_mappings, branch=branch) or [])
@@ -1483,9 +1620,13 @@ def injectRequirements(helm_chart_path, chart, branch):
 
     if is_version_compatible(branch, '2.13', '2.8', '2.13'):
         update_helm_resources(chart_name, helm_chart_path, skip_rbac_overrides, exclusions, inclusions, branch,
-                              chart.get('operatorPolicySubscriptionFields'), preserved_files)
+                              chart.get('operatorPolicySubscriptionFields'), preserved_files,
+                              fixed_namespace=fixed_namespace)
 
-    updateDeployments(chart_name, helm_chart_path, exclusions, inclusions, branch)
+    updateDeployments(chart_name, helm_chart_path, exclusions, inclusions, branch, fixed_namespace=fixed_namespace)
+
+    if fixed_namespace:
+        ensure_fixed_namespace_resource(helm_chart_path, fixed_namespace)
 
     logging.info("Updated Chart '%s' successfully", helm_chart_path)
     return errors
