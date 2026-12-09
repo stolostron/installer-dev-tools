@@ -223,6 +223,48 @@ class TestUpdateResourcesServiceAccount(unittest.TestCase):
             self.assertNotIn('namespace', updated['metadata'])
 
 
+class TestClusterManagementAddOnFixedNamespace(unittest.TestCase):
+    """ClusterManagementAddOn's own metadata.namespace is correctly never
+    set (it's cluster-scoped), but its installStrategy.placements[].namespace
+    references a *different* resource's namespace -- a chart-owned Placement,
+    for example. That nested reference must also honor fixed_namespace, or
+    installStrategy ends up pointing at a Placement that doesn't exist in
+    the namespace the Placement itself actually landed in."""
+
+    def test_installstrategy_placement_namespace_is_hardcoded(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            chart = _build_chart(tmpdir, {
+                'cma.yaml': {
+                    'apiVersion': 'addon.open-cluster-management.io/v1beta1',
+                    'kind': 'ClusterManagementAddOn',
+                    'metadata': {'name': 'dynamic-scoring-framework'},
+                    'spec': {
+                        'installStrategy': {
+                            'type': 'Placements',
+                            'placements': [{
+                                'name': 'dynamic-scoring-placement',
+                                'namespace': 'open-cluster-management',
+                            }],
+                        },
+                    },
+                },
+            })
+
+            generate_charts.update_helm_resources(
+                'test-chart', chart, False, [], [], 'release-5.1',
+                fixed_namespace='dynamic-scoring',
+            )
+
+            with open(os.path.join(chart, 'templates', 'cma.yaml')) as f:
+                updated = yaml.safe_load(f)
+
+            # The CMA resource itself is cluster-scoped -- no metadata.namespace.
+            self.assertNotIn('namespace', updated['metadata'])
+            placement = updated['spec']['installStrategy']['placements'][0]
+            self.assertEqual(placement['namespace'], 'dynamic-scoring')
+            self.assertNotIn('{{', placement['namespace'])
+
+
 class TestEnsureFixedNamespaceResource(unittest.TestCase):
     """ensure_fixed_namespace_resource must synthesize a Namespace manifest
     only when one doesn't already exist for the fixed namespace."""

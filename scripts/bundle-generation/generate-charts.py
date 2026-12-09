@@ -336,7 +336,7 @@ def merge_operatorpolicy_values(values_path, defaults):
     logging.info("Seeded OperatorPolicy defaults for %s in %s", ', '.join(sorted(defaults)), values_path)
 
 
-def ensure_addontemplate_namespace(resource_data, resource_name, default_namespace):
+def ensure_addontemplate_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     if 'spec' not in resource_data:
         return
     
@@ -353,7 +353,10 @@ def ensure_addontemplate_namespace(resource_data, resource_name, default_namespa
     for manifest in manifests:
         if 'metadata' in manifest and 'namespace' in manifest['metadata']:
             manifest_namespace = manifest['metadata']['namespace']
-            if manifest_namespace == 'open-cluster-management':
+            if fixed_namespace:
+                manifest['metadata']['namespace'] = fixed_namespace
+                logging.info(f"AddOnTemplate manifest {manifest.get('kind', 'Unknown')} namespace for '{resource_name}' fixed to: '{fixed_namespace}'")
+            elif manifest_namespace == 'open-cluster-management':
                 manifest_namespace = f"{{{{ default \"{manifest_namespace}\" .Values.global.namespace }}}}"
                 manifest['metadata']['namespace'] = manifest_namespace
                 logging.info(f"AddOnTemplate manifest {manifest.get('kind', 'Unknown')} namespace for '{resource_name}' set to: '{manifest_namespace}'")
@@ -799,7 +802,7 @@ def ensure_managedclustersetbinding_namespace(resource_data, resource_name, defa
         mcsb_metadata['namespace'] = mcsb_namespace
         logging.info(f"Namespace for ManagedClusterSetBinding {resource_name} set to {mcsb_namespace}")
 
-def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace):
+def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures that namespace references in MulticlusterRoleAssignment subject and placements are templated.
 
@@ -808,12 +811,15 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
     spec.roleAssignments[].clusterSelection.placements[].namespace.
 
     If namespace fields are set to 'open-cluster-management', they are wrapped in a Helm
-    `default` function to allow overriding via `.Values.global.namespace`.
+    `default` function to allow overriding via `.Values.global.namespace`. When fixed_namespace
+    is set, both are hardcoded to that literal instead (see ensure_clustermanagementaddon_namespace
+    for why default(...) cannot work for a consumer that always sets global.namespace).
 
     Args:
         resource_data (dict): The MulticlusterRoleAssignment resource data dictionary.
         resource_name (str): The name of the MulticlusterRoleAssignment resource.
         default_namespace (str): The default namespace template to use.
+        fixed_namespace (str): If set, hardcode namespaces to this literal instead of templating.
 
     Returns:
         None: Modifies resource_data in place.
@@ -827,7 +833,10 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
     if 'subject' in spec:
         subject = spec['subject']
         subject_namespace = subject.get('namespace', default_namespace)
-        if subject_namespace == 'open-cluster-management':
+        if fixed_namespace:
+            subject['namespace'] = fixed_namespace
+            logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} subject fixed to {fixed_namespace}")
+        elif subject_namespace == 'open-cluster-management':
             subject_namespace = f"{{{{ default \"{subject_namespace}\" .Values.global.namespace }}}}"
             subject['namespace'] = subject_namespace
             logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} subject set to {subject_namespace}")
@@ -842,12 +851,15 @@ def ensure_multiclusterroleassignment_namespace(resource_data, resource_name, de
                 continue
             for placement in cluster_selection['placements']:
                 placement_namespace = placement.get('namespace', default_namespace)
-                if placement_namespace == 'open-cluster-management':
+                if fixed_namespace:
+                    placement['namespace'] = fixed_namespace
+                    logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} placement '{placement.get('name')}' fixed to {fixed_namespace}")
+                elif placement_namespace == 'open-cluster-management':
                     placement_namespace = f"{{{{ default \"{placement_namespace}\" .Values.global.namespace }}}}"
                     placement['namespace'] = placement_namespace
                     logging.info(f"Namespace for MulticlusterRoleAssignment {resource_name} placement '{placement.get('name')}' set to {placement_namespace}")
 
-def ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace):
+def ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures namespace references in a ClusterManagementAddOn are templated.
 
@@ -858,6 +870,14 @@ def ensure_clustermanagementaddon_namespace(resource_data, resource_name, defaul
     ``{{ default "<chart value>" .Values.global.namespace }}`` so a consumer can
     override it through ``global.namespace`` while releases that do not supply
     that value keep rendering the namespace the chart shipped with.
+
+    When fixed_namespace is set, both defaultConfigs and installStrategy
+    placement namespaces are hardcoded to that literal instead -- same
+    reasoning as the fixed_namespace branch in update_helm_resources: a
+    consumer that always sets global.namespace makes the default(...)
+    fallback unreachable, which would otherwise leave a placement (or
+    defaultConfig) reference pointing at a namespace where nothing the chart
+    ships actually exists.
     """
     if 'spec' not in resource_data:
         return
@@ -870,19 +890,25 @@ def ensure_clustermanagementaddon_namespace(resource_data, resource_name, defaul
         default_config_namespace = default_config.get('namespace')
         if not default_config_namespace or is_helm_template(default_config_namespace):
             continue
-        default_config['namespace'] = f"{{{{ default \"{default_config_namespace}\" .Values.global.namespace }}}}"
+        if fixed_namespace:
+            default_config['namespace'] = fixed_namespace
+        else:
+            default_config['namespace'] = f"{{{{ default \"{default_config_namespace}\" .Values.global.namespace }}}}"
         logging.info(f"Namespace for defaultConfig '{default_config.get('name')}' for {resource_name} set to {default_config['namespace']}")
 
     cma_install_strategy = cma_spec.get('installStrategy') or {}
     for placement in cma_install_strategy.get('placements') or []:
         placement_namespace = placement.get('namespace', default_namespace)
-        if placement_namespace == 'open-cluster-management':
+        if fixed_namespace:
+            placement['namespace'] = fixed_namespace
+            logging.info(f"Namespace for Placement {placement['name']} for {resource_name} fixed to {fixed_namespace}")
+        elif placement_namespace == 'open-cluster-management':
             placement_namespace = f"{{{{ default \"{placement_namespace}\" .Values.global.namespace }}}}"
             placement['namespace'] = placement_namespace
             logging.info(f"Namespace for Placement {placement['name']} for {resource_name} set to {placement_namespace}")
     
 
-def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
+def ensure_webhook_namespace(resource_data, resource_name, default_namespace, fixed_namespace=None):
     """
     Ensures that the namespace for webhooks in a MutatingWebhookConfiguration or 
     ValidatingWebhookConfiguration is set correctly. Uses Helm templating to 
@@ -892,6 +918,10 @@ def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
         resource_data (dict): The webhook configuration resource data.
         resource_name (str): The name of the webhook resource.
         default_namespace (str): The default namespace to use if not set.
+        fixed_namespace (str): If set, hardcode the namespace to this literal
+            instead of templating it (see ensure_clustermanagementaddon_namespace
+            for why default(...) cannot work for a consumer that always sets
+            global.namespace).
 
     Returns:
         None: Modifies resource_data in place.
@@ -910,7 +940,9 @@ def ensure_webhook_namespace(resource_data, resource_name, default_namespace):
         service_namespace = service.get('namespace')
         service_path = service.get('path')
 
-        if service_namespace is None:
+        if fixed_namespace:
+            service_namespace = fixed_namespace
+        elif service_namespace is None:
             # Use the default Helm namespace if not specified
             service_namespace = default_namespace
         elif service_namespace == default_namespace:
@@ -1186,7 +1218,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure Mutating/Validating WebhookConfigurations has a service namespace set,
                 # defaulting to Helm values if not specified.
                 if kind == "MutatingWebhookConfiguration" or kind == "ValidatingWebhookConfiguration":
-                    ensure_webhook_namespace(resource_data, resource_name, default_namespace)
+                    ensure_webhook_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                 # Ensure ManagedClusterSetBinding has namespace set,
                 # defaulting to Helm values if not specified.
@@ -1196,7 +1228,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure MulticlusterRoleAssignment has namespace set for metadata, subject, and placements,
                 # defaulting to Helm values if not specified.
                 if kind == 'MulticlusterRoleAssignment':
-                    ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace)
+                    ensure_multiclusterroleassignment_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                 # Ensure Placement has namespace set for open-cluster-management references,
                 # defaulting to Helm values if not specified.
@@ -1206,7 +1238,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure AddOnTemplate has namespace set for nested manifests,
                 # defaulting to Helm values if not specified.
                 if kind == 'AddOnTemplate':
-                    ensure_addontemplate_namespace(resource_data, resource_name, default_namespace)
+                    ensure_addontemplate_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
 
                     # Point any embedded OperatorPolicy subscription at chart
                     # values so the consuming operator can override it per
@@ -1222,7 +1254,7 @@ def update_helm_resources(chartName, helmChart, skip_rbac_overrides, exclusions,
                 # Ensure ClusterManagementAddOn has namespace set,
                 # defaulting to Helm values if not specified.
                 if kind == 'ClusterManagementAddOn':
-                    ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace)
+                    ensure_clustermanagementaddon_namespace(resource_data, resource_name, default_namespace, fixed_namespace=fixed_namespace)
             
                 # Ensure the StatefulSet has a storageClassName set,
                 # defaulting to Helm values if not specified.
