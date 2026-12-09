@@ -221,6 +221,20 @@ def env_value_looks_like_image_ref(value):
     return "/" in value and (":" in value or "@" in value)
 
 
+def is_escaped_template_variable(image_value):
+    """True when *image_value* is an escaped Go template variable.
+
+    Upstream operators may use Go template variables like ``{{CONTROLLER_IMAGE}}``
+    in container ``image:`` fields.  The multiclusterhub-operator config escapes
+    these to ``{{ `{{CONTROLLER_IMAGE}}` }}`` via ``escape-template-variables``.
+    These escaped values are not real image references and must be skipped during
+    image-mapping validation.
+    """
+    if not isinstance(image_value, str):
+        return False
+    return bool(re.fullmatch(r'\{\{\s*`\{\{.*?\}\}`\s*\}\}', image_value.strip()))
+
+
 def lookup_image_key(repository, image_key_mapping):
     """Look up a repository in the image-key mapping."""
     return image_key_mapping.get(repository)
@@ -283,6 +297,9 @@ def fix_image_references(helmChart, imageKeyMapping, branch=None,
                     for container in containers:
                         if 'image' not in container:
                             continue
+                        if is_escaped_template_variable(container['image']):
+                            logging.debug("Skipping escaped template variable in image field: %s", container['image'])
+                            continue
                         repository = parse_image_ref(container['image'])["repository"]
                         container_name = container.get('name', 'unknown')
                         image_key = lookup_image_key(repository, imageKeyMapping)
@@ -302,7 +319,7 @@ def fix_image_references(helmChart, imageKeyMapping, branch=None,
                             container['imagePullPolicy'] = "{{ .Values.global.pullPolicy }}"
 
                     # Handle --agent-image-name args for init containers in Deployments
-                    if container_section == 'initContainers' and kind == "Deployment" and apply and not errors:
+                    if container_section == 'initContainers' and kind == "Deployment" and apply and not errors and imageKeys:
                         for container in containers:
                             args = container.get('args', [])
                             refreshed_args = []
@@ -492,6 +509,9 @@ def fix_addon_template_image_references(helmChart, imageKeyMapping, branch=None,
                 )
                 for container in containers:
                     if 'image' not in container:
+                        continue
+                    if is_escaped_template_variable(container['image']):
+                        logging.debug("Skipping escaped template variable in image field: %s", container['image'])
                         continue
                     repository = parse_image_ref(container['image'])["repository"]
                     container_name = container.get('name', 'unknown')
