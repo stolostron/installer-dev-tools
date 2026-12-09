@@ -106,6 +106,88 @@ def installAddonForAllClusters(yamlContent):
     # Assign the installStrategy to the yamlContent
     yamlContent['spec']['installStrategy'] = install_strategy
 
+# useExternalGlobalPlacement repoints a ClusterManagementAddOn's installStrategy
+# at the `global` Placement that already lives in the
+# `open-cluster-management-global-set` namespace, provisioned by the hub's
+# cluster-manager/backplane-operator rather than by this chart.
+#
+# Unlike installAddonForAllClusters, this always overwrites any existing
+# installStrategy: the whole point is to replace a chart-owned
+# ManagedClusterSetBinding/Placement pair with the externally managed one,
+# because chart-owned "global" ManagedClusterSetBinding/Placement resources
+# created in the default `open-cluster-management` namespace have been
+# observed to conflict with resources the hub already manages there (they
+# get reconciled away out from under the chart).
+#
+# Returns the list of placement names the installStrategy previously pointed
+# at, so the caller can remove the now-unreferenced Placement templates the
+# chart rendered for them via remove_chart_owned_global_placement_resources.
+def useExternalGlobalPlacement(yamlContent):
+    if 'spec' not in yamlContent:
+        return []
+
+    previous_placement_names = []
+    existing_strategy = yamlContent['spec'].get('installStrategy') or {}
+    for placement in existing_strategy.get('placements', []) or []:
+        name = placement.get('name')
+        if name:
+            previous_placement_names.append(name)
+
+    yamlContent['spec']['installStrategy'] = {
+        'placements': [{
+            'name': 'global', # externally managed Placement selecting all clusters
+            'namespace': 'open-cluster-management-global-set',
+            'rolloutStrategy': {
+                'type': 'All'
+            }
+        }],
+        'type': 'Placements'
+    }
+
+    return previous_placement_names
+
+# remove_chart_owned_global_placement_resources deletes a chart's own
+# ManagedClusterSetBinding(clusterSet: global) template and any Placement
+# templates a ClusterManagementAddOn's installStrategy used to reference,
+# once that installStrategy has been repointed at the externally managed
+# open-cluster-management-global-set/global Placement via
+# useExternalGlobalPlacement. Left in place, those templates would still be
+# rendered and applied even though nothing references them anymore.
+def remove_chart_owned_global_placement_resources(templateDir, superseded_placement_names):
+    if not superseded_placement_names and not os.path.isdir(templateDir):
+        return
+
+    for tempFile in list(os.listdir(templateDir)):
+        filePath = os.path.join(templateDir, tempFile)
+
+        try:
+            with open(filePath, 'r') as f:
+                resource_data = yaml.safe_load(f)
+        except Exception as e:
+            logging.error(f"Error reading YAML content from {filePath}: {e}")
+            continue
+
+        if not isinstance(resource_data, dict):
+            continue
+
+        kind = resource_data.get('kind')
+        name = (resource_data.get('metadata') or {}).get('name')
+
+        is_global_binding = (
+            kind == 'ManagedClusterSetBinding'
+            and (resource_data.get('spec') or {}).get('clusterSet') == 'global'
+        )
+        is_superseded_placement = (
+            kind == 'Placement' and name in superseded_placement_names
+        )
+
+        if is_global_binding or is_superseded_placement:
+            logging.info(
+                f"Removing chart-owned {kind} '{name}' from {filePath}: "
+                "superseded by the externally managed global/"
+                "open-cluster-management-global-set Placement"
+            )
+            os.remove(filePath)
 
 def updateServiceAccount(yamlContent):
     yamlContent['metadata'].pop('namespace', None)
@@ -384,6 +466,9 @@ def updateResources(outputDir, repo, chart, branch):
         logging.error(message)
         return [message]
 
+    use_global_set_placement = chart.get('useGlobalSetPlacement', False)
+    superseded_placement_names = []
+
     for tempFile in os.listdir(templateDir):
         filePath = os.path.join(templateDir, tempFile)
 
@@ -412,7 +497,9 @@ def updateResources(outputDir, repo, chart, branch):
             elif kind == "ClusterManagementAddOn":
                 logging.info(f"Updating ClusterManagementAddOn in {filePath}")
                 updateClusterManagementAddOn(yamlContent)
-                if chart.get('auto-install-for-all-clusters', False):
+                if use_global_set_placement:
+                    superseded_placement_names.extend(useExternalGlobalPlacement(yamlContent))
+                elif chart.get('auto-install-for-all-clusters', False):
                     installAddonForAllClusters(yamlContent)
                 changed = True
 
@@ -439,6 +526,9 @@ def updateResources(outputDir, repo, chart, branch):
         except Exception as e:
             errors.append(f"Error writing YAML content to {filePath}: {e}")
             logging.error(errors[-1])
+
+    if use_global_set_placement:
+        remove_chart_owned_global_placement_resources(templateDir, superseded_placement_names)
 
     try:
         # Escape template variables
