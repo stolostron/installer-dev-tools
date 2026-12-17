@@ -713,6 +713,359 @@ def inject_helm_flow_control(deployment, branch, sizes=None):
                         lines, i, i + 1, ".Values.global.deployOnOCP",
                     )
 
+    # -----------------------------------------------------------------
+    # Second pass: replace static proxy env-var entries.
+    #
+    # When upstream templates already have populated env blocks with
+    # static HTTP_PROXY, HTTPS_PROXY, or NO_PROXY entries, replace
+    # those entries with the hubconfig proxyConfigs if/else pattern
+    # (including a fallback NO_PROXY value from the original chart).
+    # The first pass (bare-env injection above) handles empty env
+    # blocks; this pass handles the populated-env case.
+    # -----------------------------------------------------------------
+    _PROXY_VAR_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"})
+    _BLOCK_SCALAR_RE = re.compile(r'^[|>](?:[0-9]*[+-]?|[+-][0-9]*)\s*(#.*)?$')
+
+    def _is_proxy_name_line(stripped, pname):
+        """Check if a stripped line matches ``- name: <pname>``, optionally quoted."""
+        return stripped in (f"- name: {pname}",
+                            f'- name: "{pname}"',
+                            f"- name: '{pname}'")
+
+    def _next_field_idx(lines_list, after_idx):
+        """Return index of the next non-comment, non-blank line, or None."""
+        for k in range(after_idx + 1, min(after_idx + 5, len(lines_list))):
+            kline = lines_list[k].strip()
+            if not kline or kline.startswith('#'):
+                continue
+            return k
+        return None
+
+    def _block_scalar_span(lines_list, val_idx):
+        """Return continuation-line indices for a block-scalar value.
+
+        If the value at *val_idx* is not a block scalar, returns ``[]``.
+        """
+        val_stripped = lines_list[val_idx].strip()
+        if not val_stripped.startswith("value:"):
+            return []
+        val_content = val_stripped.split("value:", 1)[1].strip()
+        if not val_content or not _BLOCK_SCALAR_RE.match(val_content):
+            return []
+        val_line_indent = len(lines_list[val_idx]) - len(lines_list[val_idx].lstrip())
+        continuations = []
+        for k in range(val_idx + 1, len(lines_list)):
+            k_line = lines_list[k]
+            if not k_line.strip():
+                continuations.append(k)
+                continue
+            if len(k_line) - len(k_line.lstrip()) > val_line_indent:
+                continuations.append(k)
+            else:
+                break
+        # Trim trailing blank lines outside the scalar.
+        while continuations and not lines_list[continuations[-1]].strip():
+            continuations.pop()
+        return continuations
+
+    # Build a set of line indices that sit inside a block-scalar span so
+    # that text like ``- name: NO_PROXY`` embedded in a multi-line value
+    # of a *different* env var is never mistaken for a real entry.
+    _block_scalar_lines = set()
+    for idx in range(len(lines)):
+        if lines[idx].strip().startswith("value:"):
+            for ci in _block_scalar_span(lines, idx):
+                _block_scalar_lines.add(ci)
+
+    # Compute which line indices fall within actual ``env:`` list ranges
+    # so that text like ``- name: NO_PROXY`` inside annotation block
+    # scalars or other non-env contexts is never scanned.
+    _env_range_lines = set()
+    for idx in range(len(lines)):
+        stripped_line = lines[idx].strip()
+        if stripped_line.startswith(("env:", "- env:")):
+            env_indent = len(lines[idx]) - len(lines[idx].lstrip())
+            for k in range(idx + 1, len(lines)):
+                kline = lines[k]
+                if not kline.strip():
+                    _env_range_lines.add(k)
+                    continue
+                k_indent = len(kline) - len(kline.lstrip())
+                if (k_indent > env_indent
+                        or (k_indent == env_indent
+                            and kline.lstrip().startswith("- "))):
+                    _env_range_lines.add(k)
+                else:
+                    break
+
+    # Collect static proxy entry positions.
+    # Each entry is (name_idx, var_name, value_idx | None, [continuation_indices]).
+    proxy_line_entries = []
+    for idx in range(len(lines)):
+        if idx in _block_scalar_lines:
+            continue
+        if idx not in _env_range_lines:
+            continue
+        s = lines[idx].strip()
+        for pname in _PROXY_VAR_NAMES:
+            if _is_proxy_name_line(s, pname):
+                # Find the next significant line (skip comments/blanks).
+                next_field = _next_field_idx(lines, idx)
+                # Skip entries that use valueFrom instead of value.
+                if (next_field is not None
+                        and lines[next_field].strip().startswith("valueFrom:")):
+                    break
+
+                val_idx = None
+                cont_lines = []
+                if (next_field is not None
+                        and lines[next_field].strip().startswith("value:")):
+                    val_idx = next_field
+                    cont_lines = _block_scalar_span(lines, val_idx)
+                proxy_line_entries.append((idx, pname, val_idx, cont_lines))
+                break
+
+    if proxy_line_entries:
+        # Group entries by container env-block boundaries.
+        # A new group starts whenever an ``env:`` / ``- env:`` header or a
+        # bare-env injection line sits between two consecutive entries.
+        proxy_groups = []
+        cur_group = [proxy_line_entries[0]]
+        for entry in proxy_line_entries[1:]:
+            prev = cur_group[-1]
+            prev_last = (prev[3][-1] if prev[3]
+                         else prev[2] if prev[2] is not None
+                         else prev[0])
+            has_boundary = False
+            for j in range(prev_last + 1, entry[0]):
+                line = lines[j]
+                if not line.strip():
+                    continue
+                if j in _block_scalar_lines:
+                    continue
+                stripped = line.strip()
+                if (stripped.startswith(("env:", "- env:"))
+                        or "hubconfig.proxyConfigs" in line):
+                    has_boundary = True
+                    break
+            if has_boundary:
+                proxy_groups.append(cur_group)
+                cur_group = [entry]
+            else:
+                cur_group.append(entry)
+        proxy_groups.append(cur_group)
+
+        for group in proxy_groups:
+            # Extract the original NO_PROXY fallback value.
+            no_proxy_fallback = "127.0.0.1,localhost"
+            no_proxy_val_idx = None
+            no_proxy_cont = []
+            for _, pname, val_idx, cont in group:
+                if pname == "NO_PROXY" and val_idx is not None:
+                    no_proxy_val_idx = val_idx
+                    no_proxy_cont = cont
+                    val_stripped = lines[val_idx].strip()
+                    if val_stripped.startswith("value:"):
+                        raw = val_stripped.split("value:", 1)[1].strip()
+                        # For simple scalars use raw; block indicators
+                        # (|, >) are handled via the continuation lines.
+                        if raw and not _BLOCK_SCALAR_RE.match(raw):
+                            no_proxy_fallback = raw
+
+            # Determine indentation from the first proxy entry.
+            first_line = lines[group[0][0]]
+            indent = first_line[: len(first_line) - len(first_line.lstrip())]
+            value_indent = indent + "  "
+
+            first_idx = group[0][0]
+            entry_indent_len = len(indent)
+
+            # Determine which proxy names already use valueFrom in the
+            # same env block so they are not duplicated in the emission.
+            last_entry = group[-1]
+            last_idx = (last_entry[3][-1] if last_entry[3]
+                        else last_entry[2] if last_entry[2] is not None
+                        else last_entry[0])
+            # Scan backwards to env: boundary.
+            env_start = first_idx
+            for j in range(first_idx - 1, max(first_idx - 50, -1), -1):
+                line = lines[j]
+                if not line.strip():
+                    continue
+                if ("hubconfig.proxyConfigs" in line
+                        or line.strip().startswith(("env:", "- env:"))):
+                    env_start = j + 1
+                    break
+                if len(line) - len(line.lstrip()) < entry_indent_len - 4:
+                    env_start = j + 1
+                    break
+            # Scan forwards to next env:/container boundary.
+            env_end = last_idx + 1
+            for j in range(last_idx + 1, min(last_idx + 50, len(lines))):
+                line = lines[j]
+                if not line.strip():
+                    continue
+                stripped_j = line.strip()
+                if (stripped_j.startswith(("env:", "- env:"))
+                        or "hubconfig.proxyConfigs" in line
+                        or len(line) - len(line.lstrip()) < entry_indent_len):
+                    env_end = j
+                    break
+            else:
+                env_end = min(last_idx + 50, len(lines))
+            valuefrom_names = set()
+            for j in range(env_start, env_end):
+                if j in _block_scalar_lines:
+                    continue
+                sj = lines[j].strip()
+                for pname in _PROXY_VAR_NAMES:
+                    if _is_proxy_name_line(sj, pname):
+                        next_vf = _next_field_idx(lines, j)
+                        if (next_vf is not None
+                                and lines[next_vf].strip().startswith("valueFrom:")):
+                            valuefrom_names.add(pname)
+
+            # Proxy names to emit in the if-block (exclude valueFrom ones).
+            emit_names = [n for n in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+                          if n not in valuefrom_names]
+
+            # Check whether the bare-env injection (first pass) already
+            # added a proxyConfigs if-block above these entries.
+            # Stop at env: boundaries to stay within the same container.
+            bare_env_idx = None
+            for j in range(first_idx - 1, max(first_idx - 50, -1), -1):
+                line = lines[j]
+                if not line.strip():
+                    continue
+                if "hubconfig.proxyConfigs" in line:
+                    bare_env_idx = j
+                    break
+                stripped = line.strip()
+                # Unmodified env: boundary — stop without match.
+                if stripped.startswith(("env:", "- env:")):
+                    break
+                # Container boundary (much lower indent).
+                line_indent_len = len(line) - len(line.lstrip())
+                if line_indent_len < entry_indent_len - 4:
+                    break
+
+            # Build the NO_PROXY fallback text block.
+            def _build_fallback(tgt_value_indent,
+                                _cont=no_proxy_cont,
+                                _val_idx=no_proxy_val_idx,
+                                _fallback=no_proxy_fallback):
+                if _val_idx is not None:
+                    val_stripped = lines[_val_idx].strip()
+                    val_content = (val_stripped.split("value:", 1)[1].strip()
+                                   if val_stripped.startswith("value:") else "")
+                    if _cont:
+                        # Block scalar: preserve value header + continuations,
+                        # re-indenting to the target level.
+                        orig_ws = len(lines[_val_idx]) - len(
+                            lines[_val_idx].lstrip()
+                        )
+                        delta = len(tgt_value_indent) - orig_ws
+                        parts = []
+                        for li in [_val_idx] + _cont:
+                            orig = lines[li]
+                            if not orig.strip():
+                                parts.append("\n")
+                                continue
+                            ws = len(orig) - len(orig.lstrip())
+                            parts.append(" " * max(0, ws + delta) + orig.lstrip())
+                        return "".join(parts)
+                    elif val_content and _BLOCK_SCALAR_RE.match(val_content):
+                        # Empty block scalar (indicator with no body lines);
+                        # preserve the indicator to keep the semantics.
+                        return f"{tgt_value_indent}value: {val_content}\n"
+                return f"{tgt_value_indent}value: {_fallback}\n"
+
+            if bare_env_idx is not None:
+                # The bare-env injection already emitted the {{- if }} block.
+                # Extract the indent it used so the else block matches.
+                for inj_line in lines[bare_env_idx].splitlines():
+                    if "- name: HTTP_PROXY" in inj_line:
+                        indent = inj_line[: len(inj_line) - len(inj_line.lstrip())]
+                        value_indent = indent + "  "
+                        break
+                # Remove proxy names that have valueFrom from the injection
+                # so the if-block does not duplicate them.
+                if valuefrom_names:
+                    inj_lines = lines[bare_env_idx].splitlines(keepends=True)
+                    filtered = []
+                    skip_value = False
+                    for inj_line in inj_lines:
+                        if skip_value:
+                            skip_value = False
+                            continue
+                        should_skip = False
+                        for vf_name in valuefrom_names:
+                            if inj_line.strip() == f"- name: {vf_name}":
+                                should_skip = True
+                                skip_value = True
+                                break
+                        if not should_skip:
+                            filtered.append(inj_line)
+                    lines[bare_env_idx] = "".join(filtered)
+                # Add else block only if NO_PROXY is not via valueFrom.
+                if "NO_PROXY" not in valuefrom_names:
+                    fallback_text = _build_fallback(value_indent)
+                    old = lines[bare_env_idx]
+                    end_pos = old.rfind("{{- end }}")
+                    if end_pos != -1:
+                        lines[bare_env_idx] = (
+                            old[:end_pos]
+                            + "{{- else }}\n"
+                            + f"{indent}- name: NO_PROXY\n"
+                            + fallback_text
+                            + "{{- end }}\n"
+                        )
+                # Blank all static proxy entries and their continuations.
+                for entry in group:
+                    lines[entry[0]] = ""
+                    if entry[2] is not None:
+                        lines[entry[2]] = ""
+                    for cl in entry[3]:
+                        lines[cl] = ""
+            else:
+                # No bare-env injection above; emit the full if/else pattern.
+                # Build if-block from emit_names (excludes valueFrom proxies).
+                if_parts = []
+                for ename in emit_names:
+                    if_parts.append(
+                        f"{indent}- name: {ename}\n"
+                        f"{value_indent}value: "
+                        f"{{{{ .Values.hubconfig.proxyConfigs.{ename} }}}}\n"
+                    )
+                # Else block only if NO_PROXY is not via valueFrom.
+                if "NO_PROXY" not in valuefrom_names:
+                    fallback_text = _build_fallback(value_indent)
+                    else_text = (
+                        "{{- else }}\n"
+                        f"{indent}- name: NO_PROXY\n"
+                        + fallback_text
+                    )
+                else:
+                    else_text = ""
+                lines[first_idx] = (
+                    "{{- if .Values.hubconfig.proxyConfigs }}\n"
+                    + "".join(if_parts)
+                    + else_text
+                    + "{{- end }}\n"
+                )
+                # Blank the first entry's value line and continuations.
+                if group[0][2] is not None:
+                    lines[group[0][2]] = ""
+                for cl in group[0][3]:
+                    lines[cl] = ""
+                # Blank remaining entries.
+                for entry in group[1:]:
+                    lines[entry[0]] = ""
+                    if entry[2] is not None:
+                        lines[entry[2]] = ""
+                    for cl in entry[3]:
+                        lines[cl] = ""
+
     # Write once after the loop (not inside the loop)
     with open(deployment, 'w', encoding='utf-8') as f:
         f.writelines(lines)
