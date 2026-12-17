@@ -405,5 +405,475 @@ class TestRBACInjectionSplit(unittest.TestCase):
             self.assertEqual(binding['roleRef']['name'], prefix)
 
 
+# ---------------------------------------------------------------------------
+# Static proxy env-var replacement
+# ---------------------------------------------------------------------------
+
+class TestStaticProxyEnvReplacement(unittest.TestCase):
+    """inject_helm_flow_control must replace static HTTP_PROXY / HTTPS_PROXY /
+    NO_PROXY env entries with the hubconfig proxyConfigs if/else pattern."""
+
+    def test_all_three_proxy_vars_replaced(self):
+        """Static HTTP_PROXY, HTTPS_PROXY, NO_PROXY are replaced with hubconfig pattern."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                    "        - name: HTTP_PROXY\n"
+                    "          value: http://proxy.example.com\n"
+                    "        - name: HTTPS_PROXY\n"
+                    "          value: https://proxy.example.com\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 127.0.0.1,localhost,.svc\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # Must contain the hubconfig if/else pattern
+            self.assertIn("{{- if .Values.hubconfig.proxyConfigs }}", content)
+            self.assertIn("{{- else }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.HTTP_PROXY }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.HTTPS_PROXY }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.NO_PROXY }}", content)
+            # The else block must preserve the original NO_PROXY fallback
+            self.assertIn("127.0.0.1,localhost,.svc", content)
+            # Static proxy entries must be removed
+            self.assertNotIn("http://proxy.example.com", content)
+            self.assertNotIn("https://proxy.example.com", content)
+
+    def test_no_proxy_fallback_preserved(self):
+        """The original NO_PROXY value is used as the fallback in the else block."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 10.0.0.0/8,172.16.0.0/12\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            self.assertIn("{{- else }}", content)
+            self.assertIn("10.0.0.0/8,172.16.0.0/12", content)
+
+    def test_non_proxy_env_vars_preserved(self):
+        """Non-proxy env vars must remain untouched."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                    "        - name: FOO\n"
+                    "          value: bar\n"
+                    "        - name: HTTP_PROXY\n"
+                    "          value: http://proxy.example.com\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 127.0.0.1,localhost\n"
+                    "        - name: BAZ\n"
+                    "          value: qux\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # Proxy entries replaced
+            self.assertIn("{{- if .Values.hubconfig.proxyConfigs }}", content)
+            self.assertIn("{{- else }}", content)
+            # Non-proxy vars preserved
+            self.assertIn("- name: FOO", content)
+            self.assertIn("value: bar", content)
+            self.assertIn("- name: BAZ", content)
+            self.assertIn("value: qux", content)
+
+    def test_indentation_preserved(self):
+        """The hubconfig pattern respects the upstream template's indentation level."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 127.0.0.1,localhost\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # All '- name:' entries in the if/else block must share the same indent
+            name_indents = []
+            for output_line in content.splitlines():
+                stripped = output_line.strip()
+                if stripped.startswith("- name:") and "PROXY" in stripped:
+                    leading = output_line[: len(output_line) - len(output_line.lstrip())]
+                    name_indents.append(leading)
+            self.assertTrue(len(name_indents) >= 2,
+                            "Expected at least 2 proxy name entries")
+            self.assertTrue(all(ind == name_indents[0] for ind in name_indents),
+                            f"Indentation mismatch across proxy entries: {name_indents}")
+
+    def test_indentation_preserved_no_bare_env(self):
+        """When env: is not bare (skipped by first pass), the indent from the
+        original static entries is preserved in the replacement."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            # env: line uses flow style so the bare-env check does NOT fire.
+            # The list items sit at a known indent.
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:   # has entries\n"
+                    "            - name: NO_PROXY\n"
+                    "              value: 10.0.0.0/8\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # The replacement must use the 12-space indent of the original entries.
+            # Check ALL matching NO_PROXY lines (both conditional and fallback).
+            no_proxy_lines = [
+                line for line in content.splitlines()
+                if "- name: NO_PROXY" in line and "proxyConfigs" not in line
+            ]
+            self.assertTrue(no_proxy_lines,
+                            "NO_PROXY fallback line not found in output")
+            for match_line in no_proxy_lines:
+                leading = match_line[: len(match_line) - len(match_line.lstrip())]
+                self.assertEqual(leading, "            ",
+                                 f"Expected 12-space indent, got {len(leading)} spaces")
+
+    def test_bare_env_injection_still_works(self):
+        """The existing bare-env injection path is not broken by the new code."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # Bare-env injection produces if-block WITHOUT else
+            self.assertIn("{{- if .Values.hubconfig.proxyConfigs }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.HTTP_PROXY }}", content)
+            self.assertNotIn("{{- else }}", content)
+
+    def test_valuefrom_entries_left_untouched(self):
+        """Proxy entries using valueFrom must not be replaced, and the if-block
+        must not re-emit proxy names that already have valueFrom definitions."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:   # has entries\n"
+                    "        - name: HTTP_PROXY\n"
+                    "          valueFrom:\n"
+                    "            configMapKeyRef:\n"
+                    "              name: proxy-config\n"
+                    "              key: http_proxy\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 127.0.0.1,localhost\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # valueFrom entry must remain completely untouched
+            self.assertIn("valueFrom:", content)
+            self.assertIn("configMapKeyRef:", content)
+            self.assertIn("key: http_proxy", content)
+            # The NO_PROXY with value: should still be replaced
+            self.assertIn("{{- if .Values.hubconfig.proxyConfigs }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.NO_PROXY }}", content)
+            # HTTP_PROXY must NOT appear in the if-block (it uses valueFrom)
+            self.assertNotIn("proxyConfigs.HTTP_PROXY", content)
+
+    def test_valuefrom_only_entries_not_collected(self):
+        """When ALL proxy vars use valueFrom, no replacement should happen."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:   # has entries\n"
+                    "        - name: HTTP_PROXY\n"
+                    "          valueFrom:\n"
+                    "            secretKeyRef:\n"
+                    "              name: proxy-secret\n"
+                    "              key: http\n"
+                    "        - name: NO_PROXY\n"
+                    "          valueFrom:\n"
+                    "            configMapKeyRef:\n"
+                    "              name: proxy-config\n"
+                    "              key: no_proxy\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # No hubconfig replacement should be injected
+            self.assertNotIn("hubconfig.proxyConfigs", content)
+            # valueFrom entries must be untouched
+            self.assertIn("valueFrom:", content)
+            self.assertIn("secretKeyRef:", content)
+            self.assertIn("configMapKeyRef:", content)
+
+    def test_block_scalar_value_blanked_completely(self):
+        """Block-scalar value lines (header + continuations) are fully removed
+        from their original position and preserved in the else fallback."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:   # has entries\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: |\n"
+                    "            127.0.0.1\n"
+                    "            localhost\n"
+                    "            .svc\n"
+                    "        - name: FOO\n"
+                    "          value: bar\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # The hubconfig replacement must be present
+            self.assertIn("{{- if .Values.hubconfig.proxyConfigs }}", content)
+            self.assertIn("{{ .Values.hubconfig.proxyConfigs.NO_PROXY }}", content)
+            # The else block must preserve the block scalar
+            self.assertIn("{{- else }}", content)
+            self.assertIn("value: |", content)
+            # Block scalar content must appear exactly once (in the fallback)
+            self.assertEqual(content.count("127.0.0.1"), 1,
+                             "Block-scalar continuation should appear only in the else block")
+            self.assertEqual(content.count("localhost"), 1)
+            self.assertEqual(content.count(".svc"), 1)
+            # Non-proxy vars untouched
+            self.assertIn("- name: FOO", content)
+            self.assertIn("value: bar", content)
+
+    def test_multi_container_separate_groups(self):
+        """Proxy entries in different containers get independent replacement blocks."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: container1\n"
+                    "        env:\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 10.0.0.0/8\n"
+                    "      - name: container2\n"
+                    "        env:\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 172.16.0.0/12\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # Both containers should get the hubconfig pattern
+            # Count occurrences: 2 if-blocks, 2 else-blocks
+            self.assertEqual(content.count("{{- if .Values.hubconfig.proxyConfigs }}"), 2)
+            self.assertEqual(content.count("{{- else }}"), 2)
+            # Split by container boundary to isolate per-container checks
+            output_lines = content.splitlines(keepends=True)
+            container_starts = [
+                i for i, ln in enumerate(output_lines)
+                if ln.strip().startswith("- name: container")
+            ]
+            self.assertEqual(len(container_starts), 2,
+                             "Expected exactly 2 container boundaries")
+            c1_text = "".join(output_lines[container_starts[0]:container_starts[1]])
+            c2_text = "".join(output_lines[container_starts[1]:])
+            # Each container's section must contain only its own NO_PROXY fallback
+            self.assertIn("10.0.0.0/8", c1_text,
+                          "container1's section should contain its NO_PROXY fallback")
+            self.assertNotIn("172.16.0.0/12", c1_text,
+                             "container1's section should NOT contain container2's NO_PROXY")
+            self.assertIn("172.16.0.0/12", c2_text,
+                          "container2's section should contain its NO_PROXY fallback")
+            self.assertNotIn("10.0.0.0/8", c2_text,
+                             "container2's section should NOT contain container1's NO_PROXY")
+
+    def test_multi_container_bare_env_scoping(self):
+        """The backward lookup for the bare-env injection stays within the
+        correct container and does not cross into a sibling's env block."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            # container1 has bare env (first pass handles it),
+            # container2 has static proxy entries.
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: container1\n"
+                    "        env:\n"
+                    "      - name: container2\n"
+                    "        env:\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 192.168.0.0/16\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # Split by container boundary for per-container assertions
+            output_lines = content.splitlines(keepends=True)
+            container_starts = [
+                i for i, ln in enumerate(output_lines)
+                if ln.strip().startswith("- name: container")
+            ]
+            self.assertEqual(len(container_starts), 2,
+                             "Expected exactly 2 container boundaries")
+            c1_text = "".join(output_lines[container_starts[0]:container_starts[1]])
+            c2_text = "".join(output_lines[container_starts[1]:])
+            # container1 (bare env) should NOT have an else block or fallback
+            self.assertNotIn("{{- else }}", c1_text,
+                             "container1 (bare env) should not have an else block")
+            self.assertNotIn("192.168.0.0/16", c1_text,
+                             "container1 should not have a NO_PROXY fallback value")
+            # container2 should have the else block with its fallback
+            self.assertIn("{{- else }}", c2_text,
+                          "container2 should have an else block")
+            self.assertIn("192.168.0.0/16", c2_text,
+                          "container2 should have its NO_PROXY fallback")
+            # Overall: exactly one else block
+            self.assertEqual(content.count("{{- else }}"), 1)
+
+
+    def test_block_scalar_content_not_matched(self):
+        """Text like ``- name: NO_PROXY`` inside a block scalar value of a
+        different env var must NOT be treated as a proxy entry."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:   # has entries\n"
+                    "        - name: CONFIG\n"
+                    "          value: |\n"
+                    "            - name: NO_PROXY\n"
+                    "              value: should-be-ignored\n"
+                    "        - name: BAZ\n"
+                    "          value: qux\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # The embedded text must NOT trigger proxy replacement
+            self.assertNotIn("hubconfig.proxyConfigs", content)
+            # The block scalar content must remain intact
+            self.assertIn("- name: NO_PROXY", content)
+            self.assertIn("should-be-ignored", content)
+            self.assertIn("- name: BAZ", content)
+
+    def test_valuefrom_proxy_not_emitted_in_if_block(self):
+        """When HTTP_PROXY uses valueFrom and NO_PROXY uses value, the
+        if-block must emit HTTPS_PROXY and NO_PROXY but NOT HTTP_PROXY."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deploy_path = os.path.join(tmpdir, "deployment.yaml")
+            with open(deploy_path, 'w') as f:
+                f.write(
+                    "spec:\n"
+                    "  template:\n"
+                    "    spec:\n"
+                    "      containers:\n"
+                    "      - name: manager\n"
+                    "        env:\n"
+                    "        - name: HTTP_PROXY\n"
+                    "          valueFrom:\n"
+                    "            configMapKeyRef:\n"
+                    "              name: proxy-config\n"
+                    "              key: http_proxy\n"
+                    "        - name: NO_PROXY\n"
+                    "          value: 127.0.0.1,localhost\n"
+                )
+            chart_utils.inject_helm_flow_control(deploy_path, "main")
+
+            with open(deploy_path) as f:
+                content = f.read()
+
+            # HTTP_PROXY must NOT be in the if-block (it uses valueFrom)
+            self.assertNotIn("proxyConfigs.HTTP_PROXY", content)
+            # HTTPS_PROXY and NO_PROXY must be emitted
+            self.assertIn("proxyConfigs.HTTPS_PROXY", content)
+            self.assertIn("proxyConfigs.NO_PROXY", content)
+            # valueFrom entry intact
+            self.assertIn("valueFrom:", content)
+            self.assertIn("configMapKeyRef:", content)
+
+
 if __name__ == '__main__':
     unittest.main()
